@@ -1,6 +1,7 @@
 mod data_rate;
 mod elf_image;
 mod intel_pt;
+mod intel_pt_decoders;
 mod perf_data;
 mod progress;
 mod symbol_cache;

@@ -1,15 +1,11 @@
-use std::{cell::RefCell, rc::Rc};
-
 use fallible_iterator::FallibleIterator;
 pub use libipt::enc_dec_builder::{Cpu, CpuVendor, Frequency};
 use libipt::{
-    block::{Block, BlockDecoder},
-    enc_dec_builder::EncoderDecoderBuilder,
-    error::{PtError, PtErrorCode},
+    block::Block,
+    error::PtError,
     event::{Event as libiptEvent, EventType as libiptEventType},
     image::Image,
     insn::Class,
-    status::Status,
 };
 
 use pt_fuser::trace::{
@@ -22,7 +18,10 @@ use pt_fuser::trace::{
 use regex::Regex;
 use tracing::{error, info, warn};
 
-use crate::data_rate::DataRateHistogram;
+use crate::{
+    data_rate::DataRateHistogram,
+    intel_pt_decoders::{BlockSynthesizer, SynthEvent},
+};
 
 pub trait ImageProvider {
     type ReadError: std::error::Error;
@@ -64,74 +63,37 @@ enum BuilderState {
     Paused(PausedTraceBuilder),
 }
 
-enum DecoderState {
-    Finished,
-    ReadEvent { continue_resync: bool },
-    ReadBlock,
-    Resync,
-    SyncForward,
-}
-
 struct Transformer<'a, 'b: 'a, 'c, I: ImageProvider> {
-    decoder: BlockDecoder<'a, 'c>,
-    // decoder holds a raw pointer to the buffer, which must outlive it
-    _buffer: &'b [u8],
-    image: Rc<RefCell<I>>,
-    tsc_conversion: TscConversion,
+    decoder: BlockSynthesizer<'a, 'b, 'c, I>,
     target_symbol: Regex,
     frame_completion_options: FrameCompletionOptions,
     traces_left: Option<usize>,
     data_rate_tracker: Option<DataRateHistogram>,
-    cur_metrics: Metrics,
     builder: Option<BuilderState>,
-    // tracks the reason why control flows from one block to the next
-    branch_reason: Class,
-    decoder_state: DecoderState,
     on_progress: Option<Box<dyn FnMut(u64)>>,
 }
 
 impl<'a, 'b: 'a, 'c, I: ImageProvider> Transformer<'a, 'b, 'c, I> {
     pub fn new(
-        decoder: BlockDecoder<'a, 'c>,
-        buffer: &'b [u8],
-        image: Rc<RefCell<I>>,
-        tsc_conversion: TscConversion,
+        decoder: BlockSynthesizer<'a, 'b, 'c, I>,
         opts: ConversionOpts,
     ) -> Result<Self, PtError> {
         Ok(Self {
             decoder,
-            _buffer: buffer,
-            image,
-            tsc_conversion,
             target_symbol: opts.target_symbol,
             frame_completion_options: opts.frame_completion_options,
             traces_left: opts.max_traces,
             data_rate_tracker: opts.data_rate_tracker,
-            cur_metrics: Metrics::constant(0),
             builder: None,
-            branch_reason: Class::Unknown,
-            decoder_state: DecoderState::SyncForward,
             on_progress: opts.on_progress,
         })
-    }
-
-    fn update_cur_metrics(&mut self, tsc: u64, insn_delta: u64) {
-        self.cur_metrics.insn_count += insn_delta;
-        if tsc >= self.cur_metrics.cycles {
-            self.cur_metrics.cycles = tsc;
-            self.cur_metrics.ts = self.tsc_conversion.convert(tsc);
-        } else {
-            warn!(
-                "TSC went backwards! From {} to {}",
-                self.cur_metrics.cycles, tsc
-            );
-        }
     }
 
     fn process_call_event(
         &self,
         mut builder: TraceBuilder,
         call_target: SymbolInfo,
+        when: Metrics,
     ) -> BuilderResult {
         let root_frame = builder.get_frame_symbol(builder.callstack_depth() - 1);
         if &call_target == root_frame {
@@ -140,12 +102,12 @@ impl<'a, 'b: 'a, 'c, I: ImageProvider> Transformer<'a, 'b, 'c, I> {
                 current trace. Unless this is supposed to be a recursive function, it likely means the root frame \
                 already returned, but we missed it due to a trace error. In this case, the trace is corrupted beyond \
                 repair, so we will end it now.",
-                self.cur_metrics.ts
+                when.ts
             );
             let depth = builder.callstack_depth();
-            self.process_return_event(builder, depth)
+            self.process_return_event(builder, depth, when)
         } else {
-            builder.push_frame(self.cur_metrics, call_target);
+            builder.push_frame(when, call_target);
             if let Some(tracker) = &self.data_rate_tracker {
                 builder.add_annotation::<DataRateStart>(tracker.rate());
             }
@@ -153,20 +115,25 @@ impl<'a, 'b: 'a, 'c, I: ImageProvider> Transformer<'a, 'b, 'c, I> {
         }
     }
 
-    fn process_return_event(&self, mut builder: TraceBuilder, levels: usize) -> BuilderResult {
+    fn process_return_event(
+        &self,
+        mut builder: TraceBuilder,
+        levels: usize,
+        when: Metrics,
+    ) -> BuilderResult {
         for i in 1..=levels {
             if let Some(tracker) = &self.data_rate_tracker {
                 builder.add_annotation::<DataRateEnd>(tracker.rate());
             }
             builder = match builder
-                .complete_frame(self.cur_metrics, Some(self.frame_completion_options))
+                .complete_frame(when, Some(self.frame_completion_options))
                 .expect("Failed to complete stack frame")
             {
                 BuilderResult::Completed(trace) => {
                     if i != levels {
                         warn!(
                             "At time {}, tried returning {} levels but trace ended after {} levels.",
-                            self.cur_metrics.ts, levels, i
+                            when.ts, levels, i
                         );
                     }
                     return BuilderResult::Completed(trace);
@@ -179,7 +146,6 @@ impl<'a, 'b: 'a, 'c, I: ImageProvider> Transformer<'a, 'b, 'c, I> {
 
     fn disable_tracing(&mut self, when: Metrics) {
         info!("Disabling tracing at time {}", when);
-        self.cur_metrics = when;
         if let Some(builder_state) = self.builder.take() {
             match builder_state {
                 BuilderState::InProgress(builder) => {
@@ -198,7 +164,6 @@ impl<'a, 'b: 'a, 'c, I: ImageProvider> Transformer<'a, 'b, 'c, I> {
 
     fn enable_tracing(&mut self, when: Metrics) {
         info!("Enabling tracing at time {}", when);
-        self.cur_metrics = when;
         if let Some(builder_state) = self.builder.take() {
             match builder_state {
                 BuilderState::InProgress(builder) => {
@@ -215,72 +180,35 @@ impl<'a, 'b: 'a, 'c, I: ImageProvider> Transformer<'a, 'b, 'c, I> {
         }
     }
 
-    fn process_event(&mut self, event: libiptEvent) {
-        let cur_metrics = if let Some(tsc) = event.tsc() {
-            Metrics {
-                cycles: tsc,
-                ts: self.tsc_conversion.convert(tsc),
-                insn_count: self.cur_metrics.insn_count,
-            }
-        } else {
-            self.cur_metrics
-        };
-
+    fn process_event(&mut self, event: libiptEvent, when: Metrics) {
         match event.event_type() {
             libiptEventType::AsnycDisabled(_)
             | libiptEventType::AsyncBranch(_)
             | libiptEventType::AsyncPaging(_) => {
                 if let Some(BuilderState::InProgress(builder)) = &mut self.builder {
-                    builder.event_occured(TraceInterrupted::ID, cur_metrics);
+                    builder.event_occured(TraceInterrupted::ID, when);
                 }
             }
             libiptEventType::Overflow(_) => {
                 if let Some(BuilderState::InProgress(builder)) = &mut self.builder {
-                    builder.event_occured(DataCollectionError::ID, cur_metrics);
+                    builder.event_occured(DataCollectionError::ID, when);
                 }
-            }
-            _ => {}
-        }
-
-        match event.event_type() {
-            libiptEventType::AsnycDisabled(_) | libiptEventType::Disabled(_) => {
-                self.disable_tracing(cur_metrics)
-            }
-            libiptEventType::Enabled(_) => self.enable_tracing(cur_metrics),
-            _ => {}
-        }
-
-        match event.event_type() {
-            libiptEventType::AsyncBranch(_)
-            | libiptEventType::AsyncPaging(_)
-            | libiptEventType::Paging(_) => {
-                // these events indicate out-of-the-ordinary control flow (e.g., trap to kernel)
-                self.branch_reason = Class::Unknown;
-            }
-            libiptEventType::Enabled(_) => {
-                // after tracing is re-enabled, we could be anywhere in the program and
-                // don't know how we got there
-                self.branch_reason = Class::Unknown;
-            }
-            libiptEventType::Overflow(_) => {
-                // after the overflow is cleared, we could be arbitrarily further into the program
-                self.branch_reason = Class::Unknown;
             }
             _ => {}
         }
     }
 
-    fn process_block(&mut self, block: Block) -> Option<Trace> {
-        let block_sym = match self.image.borrow_mut().resolve_symbol(block.ip()) {
-            Ok(s) => s,
-            Err(_) => fallback_symbol(),
-        };
-
-        let branch_reason = self.branch_reason;
-        self.branch_reason = block.class();
+    fn process_block(
+        &mut self,
+        block: Block,
+        block_sym: Option<SymbolInfo>,
+        branch_reason: Class,
+        when: Metrics,
+    ) -> Option<Trace> {
+        let block_sym = block_sym.unwrap_or_else(fallback_symbol);
 
         info!("{:?} into {}", branch_reason, block_sym);
-        info!("at time {} with ip {}", self.cur_metrics, block.ip());
+        info!("at time {} with ip {}", when, block.ip());
 
         // How we handle [unknown] frames
         // ------------------------------
@@ -315,7 +243,7 @@ impl<'a, 'b: 'a, 'c, I: ImageProvider> Transformer<'a, 'b, 'c, I> {
                 BuilderState::Paused(_) => {
                     error!(
                         "Decoding a block but the trace is paused (as time {})!",
-                        self.cur_metrics
+                        when
                     );
                     self.builder = Some(builder);
                     return None;
@@ -327,11 +255,11 @@ impl<'a, 'b: 'a, 'c, I: ImageProvider> Transformer<'a, 'b, 'c, I> {
             let builder_result = if is_unknown(current_sym) {
                 if !is_unknown(&block_sym) {
                     if let Some(levels) = contained_in_callstack(&builder, block.ip()) {
-                        self.process_return_event(builder, levels)
+                        self.process_return_event(builder, levels, when)
                     } else {
-                        match self.process_return_event(builder, 2) {
+                        match self.process_return_event(builder, 2, when) {
                             BuilderResult::Builder(new_builder) => {
-                                self.process_call_event(new_builder, block_sym)
+                                self.process_call_event(new_builder, block_sym, when)
                             }
                             r => r,
                         }
@@ -350,13 +278,13 @@ impl<'a, 'b: 'a, 'c, I: ImageProvider> Transformer<'a, 'b, 'c, I> {
 
                 match returning_levels {
                     Some(levels) if branch_reason != Class::Call => {
-                        self.process_return_event(builder, levels)
+                        self.process_return_event(builder, levels, when)
                     }
-                    _ => self.process_call_event(builder, block_sym),
+                    _ => self.process_call_event(builder, block_sym, when),
                 }
             } else if branch_reason == Class::Call {
                 // function was probably called recursively
-                self.process_call_event(builder, block_sym)
+                self.process_call_event(builder, block_sym, when)
             } else {
                 BuilderResult::Builder(builder)
             };
@@ -366,13 +294,13 @@ impl<'a, 'b: 'a, 'c, I: ImageProvider> Transformer<'a, 'b, 'c, I> {
                     self.builder = Some(BuilderState::InProgress(new_builder));
                 }
                 BuilderResult::Completed(trace) => {
-                    info!("Trace completed at time {}!", self.cur_metrics);
+                    info!("Trace completed at time {}!", when);
                     return Some(trace);
                 }
             }
         } else if !is_unknown(&block_sym) && self.target_symbol.is_match(&block_sym.name) {
             info!("Starting trace: symbol={}", block_sym.name);
-            let mut new_builder = TraceBuilder::new(self.cur_metrics, block_sym);
+            let mut new_builder = TraceBuilder::new(when, block_sym);
             new_builder.new_event(
                 DataCollectionError::ID,
                 DataCollectionError::NAME.to_string(),
@@ -388,155 +316,51 @@ impl<'a, 'b: 'a, 'c, I: ImageProvider> Transformer<'a, 'b, 'c, I> {
         None
     }
 
-    fn update_state(&mut self, status: Status) {
-        if status.eos() {
-            self.decoder_state = DecoderState::Finished;
-        } else if status.event_pending() {
-            self.decoder_state = DecoderState::ReadEvent {
-                continue_resync: false,
-            };
-        } else {
-            self.decoder_state = DecoderState::ReadBlock;
-        }
-    }
-
     fn produce_trace(&mut self) -> Result<Option<Trace>, PtError> {
         loop {
+            let Some(synth_event) = self.decoder.next()? else {
+                return Ok(None);
+            };
+
             if let Some(on_offset) = &mut self.on_progress
-                && let Ok(cur_offset) = self.decoder.offset()
+                && let Some(cur_offset) = self.decoder.offset()
             {
                 on_offset(cur_offset);
             }
 
-            match self.decoder_state {
-                DecoderState::Finished => {
-                    return Ok(None);
-                }
-                DecoderState::Resync => {
-                    self.branch_reason = Class::Unknown;
-                    match self.decoder.resync() {
-                        Ok(new_status) => {
-                            if let Ok((tsc, _, _)) = self.decoder.time() {
-                                self.update_cur_metrics(tsc, 0);
-                            }
-                            // resync() returns ip_suppressed to indicate it resync-ed in an
-                            // area where tracing was disabled
-                            if new_status.ip_supressed() {
-                                self.disable_tracing(self.cur_metrics);
-                            }
-                            self.update_state(new_status);
-                        }
-                        Err(err) => match err.code() {
-                            PtErrorCode::EventIgnored => {
-                                self.decoder_state = DecoderState::ReadEvent {
-                                    continue_resync: true,
-                                };
-                            }
-                            PtErrorCode::Eos => {
-                                self.decoder_state = DecoderState::Finished;
-                            }
-                            _ => {
-                                error!("Unexpected error when resyncing: {:?}", err);
-                                self.decoder_state = DecoderState::Finished;
-                                return Err(err);
-                            }
-                        },
+            let cur_metrics = self.decoder.metrics();
+
+            match synth_event {
+                SynthEvent::NewBlock {
+                    block,
+                    block_sym,
+                    branch_reason,
+                } => {
+                    if let Some(tracker) = &mut self.data_rate_tracker
+                        && let Some(offset) = self.decoder.offset()
+                    {
+                        tracker.update(offset, cur_metrics.ts);
+                    }
+
+                    if let Some(finished_trace) =
+                        self.process_block(block, block_sym, branch_reason, cur_metrics)
+                    {
+                        return Ok(Some(finished_trace));
                     }
                 }
-                DecoderState::SyncForward => {
-                    self.branch_reason = Class::Unknown;
+                SynthEvent::Event(event) => {
+                    self.process_event(event, cur_metrics);
+                }
+                SynthEvent::TracingDisabled => {
+                    self.disable_tracing(cur_metrics);
+                }
+                SynthEvent::TracingEnabled => {
+                    self.enable_tracing(cur_metrics);
+                }
+                SynthEvent::ResyncedToPSB => {
                     if self.builder.is_some() {
                         error!("Discarding trace as we sync to the next PSB!");
                         self.builder = None;
-                    }
-                    // only fails if a bad packet is encountered, which is unrecoverable
-                    let status = self.decoder.sync_forward()?;
-                    self.update_state(status);
-                }
-                DecoderState::ReadEvent { continue_resync } => {
-                    match self.decoder.event() {
-                        Ok((event, status)) => {
-                            self.update_state(status);
-                            if !matches!(self.decoder_state, DecoderState::Finished) {
-                                if !event.status_update() {
-                                    self.process_event(event);
-                                }
-                                if continue_resync {
-                                    self.decoder_state = DecoderState::Resync;
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            if matches!(err.code(), PtErrorCode::BadQuery) {
-                                // shouldn't happen since we know an event is pending
-                                self.decoder_state = DecoderState::ReadBlock;
-                            } else {
-                                // other errors shouldn't be possible unless something
-                                // very wrong happened
-                                error!("Unexpected error when decoding event: {:?}", err);
-                                self.decoder_state = DecoderState::Finished;
-                                return Err(err);
-                            }
-                        }
-                    }
-                }
-                DecoderState::ReadBlock => {
-                    match self.decoder.decode_next() {
-                        Ok((block, status)) => {
-                            self.update_state(status);
-
-                            let (tsc, _, _) = self.decoder.time()?;
-                            self.update_cur_metrics(tsc, block.ninsn() as u64);
-
-                            if let Some(tracker) = &mut self.data_rate_tracker {
-                                tracker.update(self.decoder.offset()?, self.cur_metrics.ts);
-                            }
-
-                            if let Some(finished_trace) = self.process_block(block) {
-                                return Ok(Some(finished_trace));
-                            }
-                        }
-                        Err(err) => {
-                            match err.code() {
-                                PtErrorCode::BadContext
-                                | PtErrorCode::BadOpc
-                                | PtErrorCode::BadPacket => {
-                                    error!(
-                                        "Unrecoverable decoder error, trace data is likely corrupted! {:?}",
-                                        err
-                                    );
-                                    // these indicate the data stream is corrupted
-                                    self.decoder_state = DecoderState::Finished;
-                                    return Err(err);
-                                }
-                                PtErrorCode::Nosync | PtErrorCode::RetstackEmpty => {
-                                    error!(
-                                        "Recoverable decoder error, but must sync to PSB! {:?}",
-                                        err
-                                    );
-                                    self.decoder_state = DecoderState::SyncForward;
-                                }
-                                PtErrorCode::Eos => {
-                                    self.decoder_state = DecoderState::Finished;
-                                }
-                                PtErrorCode::Nomap
-                                | PtErrorCode::BadInsn
-                                | PtErrorCode::BadImage
-                                | PtErrorCode::BadRetcomp
-                                | PtErrorCode::BadQuery => {
-                                    warn!("Recoverable decoder error! {:?}", err);
-                                    // these errors likely indicate that the memory image is outdated or incomplete
-                                    // trace data should be recoverable, so we can just resync at the next known IP
-                                    self.decoder_state = DecoderState::Resync;
-                                }
-                                _ => {
-                                    // these other errors shouldn't be possible?
-                                    error!("Unexpected error when decoding block: {:?}", err);
-                                    self.decoder_state = DecoderState::Finished;
-                                    return Err(err);
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -551,7 +375,7 @@ impl<I: ImageProvider> FallibleIterator for Transformer<'_, '_, '_, I> {
     fn next(&mut self) -> Result<Option<Self::Item>, Self::Error> {
         if let Some(traces_left) = &mut self.traces_left {
             if *traces_left == 0 {
-                self.decoder_state = DecoderState::Finished;
+                return Ok(None);
             } else {
                 *traces_left -= 1;
             }
@@ -596,36 +420,6 @@ pub fn convert<'a, 'b: 'a, 'c, I: ImageProvider + 'a + 'c>(
     metadata: &TraceMetadata,
     opts: ConversionOpts,
 ) -> Result<impl FallibleIterator<Item = Trace, Error = PtError> + 'a, PtError> {
-    let builder = EncoderDecoderBuilder::<BlockDecoder>::new()
-        .cpu(metadata.cpu_info)
-        .freq(metadata.frequency_info);
-    let builder = unsafe { builder.buffer_from_raw(data.as_mut_ptr(), data.len()) };
-
-    let builder = builder
-        .set_end_on_call(true)
-        .set_enable_tick_events(true)
-        .set_end_on_jump(true)
-        .set_keep_tcal_on_ovf(true)
-        .set_enable_iflags_events(false);
-
-    let mut decoder = builder.build()?;
-
-    let image_provider_cell = Rc::new(RefCell::new(image_provider));
-
-    let image_provider_clone = image_provider_cell.clone();
-    decoder_image.set_callback(Some(
-        move |buf: &mut [u8], vaddr, _| match image_provider_clone
-            .borrow_mut()
-            .read_chunk(buf, vaddr)
-        {
-            Ok(bytes) => bytes as i32,
-            Err(err) => {
-                warn!("Error reading memory chunk: {}", err);
-                -(PtErrorCode::Nomap as i32)
-            }
-        },
-    ));
-    decoder.set_image(Some(decoder_image))?;
-
-    Transformer::new(decoder, data, image_provider_cell, metadata.tsc_info, opts)
+    let block_synth = BlockSynthesizer::new(data, decoder_image, image_provider, metadata)?;
+    Transformer::new(block_synth, opts)
 }
