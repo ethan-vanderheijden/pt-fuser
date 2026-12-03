@@ -48,7 +48,7 @@ pub struct RawTrace {
 struct IncompleteAuxtrace {
     data: Vec<u8>,
     cur_index: Option<u32>,
-    cur_offset: u64,
+    cur_offset: Option<u64>,
     image: ElfImage,
 }
 
@@ -61,7 +61,7 @@ impl IncompleteAuxtrace {
         IncompleteAuxtrace {
             data: Vec::new(),
             cur_index: None,
-            cur_offset: 0,
+            cur_offset: None,
             image,
         }
     }
@@ -71,16 +71,18 @@ impl IncompleteAuxtrace {
             && cur_index != index
         {
             // thread switch to new CPU, buffer offset restarts
-            self.cur_offset = 0;
+            self.cur_offset = Some(0);
         }
         self.cur_index = Some(index);
 
-        if offset <= self.cur_offset {
-            // Don't need to worry about checking offset
+        // if Intel PT ran in snapshot mode, the first part of the buffer is overridden
+        // so the first offset we see is arbitrary
+        if self.cur_offset.is_none() || offset <= self.cur_offset.unwrap() {
+            // Don't need to worry if offset is slightly before cur_offset
             // sometimes, Intel PT will pad the output stream with 0x00s
-            // but 0x00 is a valid pad packet, so keeping them is fine
+            // but 0x00 is a valid pad packet, so keeping them is harmless
             self.data.extend_from_slice(part_data);
-            self.cur_offset += part_data.len() as u64;
+            self.cur_offset = Some(offset + part_data.len() as u64);
             Ok(())
         } else {
             Err(Error::BadAuxtrace("Auxtrace records must be read in order. We don't currently support out-of-order auxtrace records.".to_string()))
