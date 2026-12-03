@@ -2022,7 +2022,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 [[package]]
 name = "libipt"
 version = "0.4.0"
-source = "git+https://github.com/ethan-vanderheijden/libipt-rs#cf1b68d8f3bfa23e0de6b9f0e1b7cab3aa686679"
+source = "git+https://github.com/ethan-vanderheijden/libipt-rs#2bc98557a3f1545111ccaf11fc2c93955a85b98e"
 dependencies = [
  "bitflags 2.13.2",
  "derive_more",
@@ -2033,7 +2033,7 @@ dependencies = [
 [[package]]
 name = "libipt-sys"
 version = "0.2.4"
-source = "git+https://github.com/sum-catnip/libipt-sys.git#b4b2688db99e3ca367782f4633839904295cea24"
+source = "git+https://github.com/ethan-vanderheijden/libipt-sys.git#3d592220570494f3245543e77ac0731728894c61"
 dependencies = [
  "bindgen",
  "cmake",
@@ -3598,7 +3598,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",

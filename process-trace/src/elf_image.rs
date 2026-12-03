@@ -16,38 +16,43 @@ use crate::{intel_pt::ImageProvider, symbol_cache::SymbolCache};
 const X86_64_PLT0_SIZE: u64 = 0x10;
 const X86_64_PLT_STUB_SIZE: u64 = 0x10;
 
-static VMLINUX_PATH: OnceLock<Result<String, String>> = OnceLock::new();
+static VMLINUX_PATH: OnceLock<Option<String>> = OnceLock::new();
 
-pub fn find_vmlinux() -> Result<&'static str, &'static str> {
-    let s = VMLINUX_PATH.get_or_init(|| {
+/// Default vmlinux search paths; `{release}` is replaced with the running kernel's release.
+pub const DEFAULT_VMLINUX_SEARCH_PATHS: [&str; 5] = [
+    "/boot/vmlinux-{release}",
+    "/usr/lib/debug/boot/vmlinux-{release}",
+    "/lib/modules/{release}/build/vmlinux",
+    "/usr/lib/debug/lib/modules/{release}/vmlinux",
+    "/usr/lib/debug/boot/vmlinux-{release}.debug",
+];
+
+/// Searches `search_paths` for vmlinux and caches the result. Only the first call searches.
+pub fn cache_vmlinux_path<S: AsRef<str>>(search_paths: &[S]) {
+    VMLINUX_PATH.get_or_init(|| {
         let uname = match uname::uname() {
             Ok(res) => res,
             Err(e) => {
-                return Err(format!("Failed to get 'uname' information: {}", e));
+                error!("Failed to get 'uname' information: {}", e);
+                return None;
             }
         };
 
-        let candidates = [
-            format!("/boot/vmlinux-{}", uname.release),
-            format!("/usr/lib/debug/boot/vmlinux-{}", uname.release),
-            format!("/lib/modules/{}/build/vmlinux", uname.release),
-            format!("/usr/lib/debug/lib/modules/{}/vmlinux", uname.release),
-            format!("/usr/lib/debug/boot/vmlinux-{}.debug", uname.release),
-        ];
-        let mut failures = String::new();
-        for path in candidates {
+        let mut failures = Vec::new();
+        for template in search_paths {
+            let path = template.as_ref().replace("{release}", &uname.release);
             match File::open(&path) {
-                Ok(_) => return Ok(path),
-                Err(e) => failures.push_str(&format!("\n  {} - {}", path, e)),
+                Ok(_) => return Some(path),
+                Err(e) => failures.push(format!("  {} - {}", path, e)),
             }
         }
 
-        Err(format!(
-            "Could not find vmlinux in any of the following paths:{}",
-            failures
-        ))
+        error!("Could not find vmlinux in any of the following paths:");
+        for failure in failures {
+            error!("{}", failure);
+        }
+        None
     });
-    s.as_ref().map(String::as_str).map_err(String::as_str)
 }
 
 fn demangle_symbol_name(name: &str) -> String {
@@ -185,9 +190,12 @@ impl ElfCache {
                     file_name, e
                 ))
             }),
-            DsoKey::Kernel => find_vmlinux().map_err(|_| {
-                Error::MappingRead("Could not find vmlinux for kernel mapping".to_string())
-            }),
+            DsoKey::Kernel => VMLINUX_PATH
+                .get()
+                .and_then(|o| o.as_deref())
+                .ok_or_else(|| {
+                    Error::MappingRead("Could not find vmlinux for kernel mapping".to_string())
+                }),
             _ => Err(Error::MappingRead(format!(
                 "Unsupported file mapping type: {:?}",
                 key

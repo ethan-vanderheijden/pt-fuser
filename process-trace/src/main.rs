@@ -21,7 +21,7 @@ use libipt::image::Image;
 use pt_fuser::trace::{Trace, builder::FrameCompletionOptions};
 use regex::Regex;
 use threadpool::ThreadPool;
-use tracing::{Level, error, info};
+use tracing::{Level, info};
 
 use crate::{data_rate::DataRateHistogram, intel_pt::ConversionOpts, progress::ProgressTracker};
 
@@ -74,6 +74,13 @@ pub struct Args {
         help = "Enable verbose logging (disables progress bar)"
     )]
     verbose: bool,
+    #[clap(
+        long,
+        value_delimiter = ',',
+        default_values_t = elf_image::DEFAULT_VMLINUX_SEARCH_PATHS.map(String::from),
+        help = "Paths to search for vmlinux, comma-separated or repeated ('{release}' expands to the kernel release)"
+    )]
+    vmlinux_search_path: Vec<String>,
 }
 
 fn main() {
@@ -111,11 +118,7 @@ fn main() {
         Some(args.max_traces)
     };
 
-    // look for vmlinux up front so any error is reported early
-    match elf_image::find_vmlinux() {
-        Ok(_) => {}
-        Err(reason) => error!(reason),
-    }
+    elf_image::cache_vmlinux_path(&args.vmlinux_search_path);
 
     let (metadata, raw_data_vec) =
         perf_data::parse_perf_data(&args.perf_file).expect("Failed to parse perf.data");
