@@ -1,11 +1,12 @@
 use std::{collections::HashMap, fmt::Display, fs::File, io::BufReader};
 
 use linux_perf_data::{
-    AuxtraceInfo, DsoKey, PerfFileReader, PerfFileRecord, UserRecord, linux_perf_event_reader::{EventRecord, Mmap2FileId, PerfEventType},
+    AuxtraceInfo, DsoKey, PerfFileReader, PerfFileRecord, UserRecord,
+    linux_perf_event_reader::{EventRecord, Mmap2FileId, PerfEventType},
 };
 
 use crate::{
-    elf_image::{self, ElfImage},
+    elf::{self, ElfImage},
     intel_pt::{Cpu, CpuVendor, Frequency, TraceMetadata, TscConversion},
 };
 
@@ -17,7 +18,7 @@ pub enum Error {
     PerfData(linux_perf_data::Error),
     BadCpuID(String),
     BadAuxtrace(String),
-    ElfImage(elf_image::Error),
+    ElfImage(elf::Error),
     NoAuxtraceInfo,
     BadFrequencyInfo(String),
 }

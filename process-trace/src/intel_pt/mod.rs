@@ -1,3 +1,5 @@
+mod decoders;
+
 use fallible_iterator::FallibleIterator;
 pub use libipt::enc_dec_builder::{Cpu, CpuVendor, Frequency};
 use libipt::{
@@ -18,8 +20,8 @@ use regex::Regex;
 use tracing::{error, info, warn};
 
 use crate::{
-    data_rate::DataRateHistogram,
-    intel_pt_decoders::{BlockSynthesizer, FlowChangeReason, SynthEvent},
+    analysis::data_rate::DataRateHistogram,
+    intel_pt::decoders::{BlockSynthesizer, FlowChangeReason, SynthEvent},
 };
 
 pub trait ImageProvider {
@@ -321,8 +323,7 @@ impl<'a, 'b: 'a, 'c, I: ImageProvider> Transformer<'a, 'b, 'c, I> {
                 return Ok(None);
             };
 
-            if let Some(on_offset) = &mut self.on_progress
-            {
+            if let Some(on_offset) = &mut self.on_progress {
                 on_offset(self.block_synth.offset());
             }
 
@@ -333,8 +334,7 @@ impl<'a, 'b: 'a, 'c, I: ImageProvider> Transformer<'a, 'b, 'c, I> {
                     branch_reason,
                     when,
                 } => {
-                    if let Some(tracker) = &mut self.data_rate_tracker
-                    {
+                    if let Some(tracker) = &mut self.data_rate_tracker {
                         tracker.update(self.block_synth.offset(), when.ts);
                     }
 

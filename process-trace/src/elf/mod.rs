@@ -1,3 +1,5 @@
+mod symbol_cache;
+
 use std::{collections::HashMap, fmt::Display, fs::File, sync::OnceLock};
 
 use blazesym::symbolize::{
@@ -10,7 +12,7 @@ use memmap2::Mmap;
 use pt_fuser::trace::SymbolInfo;
 use tracing::{error, info, warn};
 
-use crate::{intel_pt::ImageProvider, symbol_cache::SymbolCache};
+use crate::{elf::symbol_cache::SymbolCache, intel_pt::ImageProvider};
 
 // for now, only support x86_64 PLT stubs since only x86_64 has Intel PT
 const X86_64_PLT0_SIZE: u64 = 0x10;
