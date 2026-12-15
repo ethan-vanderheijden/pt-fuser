@@ -5,7 +5,6 @@ use libipt::{
     error::PtError,
     event::{Event as libiptEvent, EventType as libiptEventType},
     image::Image,
-    insn::Class,
 };
 
 use pt_fuser::trace::{
@@ -20,7 +19,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     data_rate::DataRateHistogram,
-    intel_pt_decoders::{BlockSynthesizer, SynthEvent},
+    intel_pt_decoders::{BlockSynthesizer, FlowChangeReason, SynthEvent},
 };
 
 pub trait ImageProvider {
@@ -64,7 +63,7 @@ enum BuilderState {
 }
 
 struct Transformer<'a, 'b: 'a, 'c, I: ImageProvider> {
-    decoder: BlockSynthesizer<'a, 'b, 'c, I>,
+    block_synth: BlockSynthesizer<'a, 'b, 'c, I>,
     target_symbol: Regex,
     frame_completion_options: FrameCompletionOptions,
     traces_left: Option<usize>,
@@ -75,11 +74,11 @@ struct Transformer<'a, 'b: 'a, 'c, I: ImageProvider> {
 
 impl<'a, 'b: 'a, 'c, I: ImageProvider> Transformer<'a, 'b, 'c, I> {
     pub fn new(
-        decoder: BlockSynthesizer<'a, 'b, 'c, I>,
+        block_synth: BlockSynthesizer<'a, 'b, 'c, I>,
         opts: ConversionOpts,
     ) -> Result<Self, PtError> {
         Ok(Self {
-            decoder,
+            block_synth,
             target_symbol: opts.target_symbol,
             frame_completion_options: opts.frame_completion_options,
             traces_left: opts.max_traces,
@@ -202,7 +201,7 @@ impl<'a, 'b: 'a, 'c, I: ImageProvider> Transformer<'a, 'b, 'c, I> {
         &mut self,
         block: Block,
         block_sym: Option<SymbolInfo>,
-        branch_reason: Class,
+        branch_reason: FlowChangeReason,
         when: Metrics,
     ) -> Option<Trace> {
         let block_sym = block_sym.unwrap_or_else(fallback_symbol);
@@ -269,7 +268,7 @@ impl<'a, 'b: 'a, 'c, I: ImageProvider> Transformer<'a, 'b, 'c, I> {
                 }
             } else if !current_sym.contains(block.ip()) {
                 let returning_levels = contained_in_callstack(&builder, block.ip()).or(
-                    if (branch_reason == Class::Return) && builder.callstack_depth() == 1 {
+                    if branch_reason.is_return() && builder.callstack_depth() == 1 {
                         Some(1)
                     } else {
                         None
@@ -277,12 +276,12 @@ impl<'a, 'b: 'a, 'c, I: ImageProvider> Transformer<'a, 'b, 'c, I> {
                 );
 
                 match returning_levels {
-                    Some(levels) if branch_reason != Class::Call => {
+                    Some(levels) if !branch_reason.is_call() => {
                         self.process_return_event(builder, levels, when)
                     }
                     _ => self.process_call_event(builder, block_sym, when),
                 }
-            } else if branch_reason == Class::Call {
+            } else if branch_reason.is_call() {
                 // function was probably called recursively
                 self.process_call_event(builder, block_sym, when)
             } else {
@@ -318,44 +317,41 @@ impl<'a, 'b: 'a, 'c, I: ImageProvider> Transformer<'a, 'b, 'c, I> {
 
     fn produce_trace(&mut self) -> Result<Option<Trace>, PtError> {
         loop {
-            let Some(synth_event) = self.decoder.next()? else {
+            let Some(synth_event) = self.block_synth.next()? else {
                 return Ok(None);
             };
 
             if let Some(on_offset) = &mut self.on_progress
-                && let Some(cur_offset) = self.decoder.offset()
             {
-                on_offset(cur_offset);
+                on_offset(self.block_synth.offset());
             }
-
-            let cur_metrics = self.decoder.metrics();
 
             match synth_event {
                 SynthEvent::NewBlock {
                     block,
                     block_sym,
                     branch_reason,
+                    when,
                 } => {
                     if let Some(tracker) = &mut self.data_rate_tracker
-                        && let Some(offset) = self.decoder.offset()
                     {
-                        tracker.update(offset, cur_metrics.ts);
+                        tracker.update(self.block_synth.offset(), when.ts);
                     }
 
                     if let Some(finished_trace) =
-                        self.process_block(block, block_sym, branch_reason, cur_metrics)
+                        self.process_block(block, block_sym, branch_reason, when)
                     {
                         return Ok(Some(finished_trace));
                     }
                 }
-                SynthEvent::Event(event) => {
-                    self.process_event(event, cur_metrics);
+                SynthEvent::Event { event, when } => {
+                    self.process_event(event, when);
                 }
-                SynthEvent::TracingDisabled => {
-                    self.disable_tracing(cur_metrics);
+                SynthEvent::TracingDisabled { when } => {
+                    self.disable_tracing(when);
                 }
-                SynthEvent::TracingEnabled => {
-                    self.enable_tracing(cur_metrics);
+                SynthEvent::TracingEnabled { when } => {
+                    self.enable_tracing(when);
                 }
                 SynthEvent::ResyncedToPSB => {
                     if self.builder.is_some() {
