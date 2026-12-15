@@ -22,7 +22,7 @@ use threadpool::ThreadPool;
 use tracing::{Level, info};
 
 use crate::{
-    analysis::data_rate::DataRateHistogram, intel_pt::ConversionOpts, progress::ProgressTracker,
+    analysis::data_rate::DataRateTracker, intel_pt::ConversionOpts, progress::ProgressTracker,
 };
 
 #[derive(Parser)]
@@ -57,14 +57,8 @@ pub struct Args {
     data_rate_window: u64,
     #[clap(
         long,
-        default_value_t = 25,
-        help = "Roughly how often (in nanoseconds) the data rate calculation is updated"
-    )]
-    data_rate_granularity: u64,
-    #[clap(
-        long,
         default_value_t = false,
-        help = "Do not measure Intel PT's produced data rate (overrides --data_rate_window and --data_rate_granularity)"
+        help = "Do not measure Intel PT's produced data rate (overrides --data_rate_window)"
     )]
     no_data_rate: bool,
     #[clap(
@@ -141,10 +135,7 @@ fn main() {
             frame_completion_options: trace_options,
             max_traces: trace_limit,
             data_rate_tracker: if !args.no_data_rate {
-                Some(DataRateHistogram::new(
-                    args.data_rate_window,
-                    args.data_rate_granularity,
-                ))
+                Some(DataRateTracker::new(args.data_rate_window))
             } else {
                 None
             },

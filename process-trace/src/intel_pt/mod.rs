@@ -20,7 +20,7 @@ use regex::Regex;
 use tracing::{error, info, warn};
 
 use crate::{
-    analysis::data_rate::DataRateHistogram,
+    analysis::data_rate::DataRateTracker,
     intel_pt::decoders::{BlockSynthesizer, FlowChangeReason, SynthEvent},
 };
 
@@ -69,7 +69,7 @@ struct Transformer<'a, 'b: 'a, 'c, I: ImageProvider> {
     target_symbol: Regex,
     frame_completion_options: FrameCompletionOptions,
     traces_left: Option<usize>,
-    data_rate_tracker: Option<DataRateHistogram>,
+    data_rate_tracker: Option<DataRateTracker>,
     builder: Option<BuilderState>,
     on_progress: Option<Box<dyn FnMut(u64)>>,
 }
@@ -397,7 +397,7 @@ pub struct ConversionOpts {
     pub target_symbol: Regex,
     pub frame_completion_options: FrameCompletionOptions,
     pub max_traces: Option<usize>,
-    pub data_rate_tracker: Option<DataRateHistogram>,
+    pub data_rate_tracker: Option<DataRateTracker>,
     /// Called on every decode step with the decoder's byte offset into the trace data.
     pub on_progress: Option<Box<dyn FnMut(u64)>>,
 }

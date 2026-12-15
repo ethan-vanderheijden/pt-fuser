@@ -1,4 +1,4 @@
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
 use fallible_iterator::FallibleIterator;
 use libipt::{
@@ -581,7 +581,7 @@ impl<I: ImageProvider> FallibleIterator for BlockSynthesizer<'_, '_, '_, I> {
 
 struct ControlPacketIterator<'a> {
     decoder: PacketIterator<'a>,
-    buffered_packets: Vec<ControlPacket>,
+    buffered_packets: VecDeque<ControlPacket>,
     // set after an OVF or after syncing to a PSB, where the next FUP gives the IP that
     // decoding resumes at, so it produces a block
     // all other FUPs only report the IP of an event (interrupt, TSX, PTWRITE, PSB+ status, ...)
@@ -592,7 +592,7 @@ impl<'a> ControlPacketIterator<'a> {
     fn new(buffer: &'a mut [u8], metadata: &TraceMetadata) -> Result<Self, PtError> {
         Ok(Self {
             decoder: PacketIterator::new(buffer, metadata)?,
-            buffered_packets: Vec::new(),
+            buffered_packets: VecDeque::new(),
             resume_at_fup: false,
         })
     }
@@ -631,26 +631,26 @@ impl<'a> ControlPacketIterator<'a> {
                 }
             })?;
         self.buffered_packets.drain(..tnt_idx);
-        Some(self.buffered_packets.remove(0))
+        self.buffered_packets.pop_front()
     }
 
     /// Pops the next TIP if it is in the first or second position of the queue. Never looks past an OVF.
     fn pull_tip(&mut self) -> Option<ControlPacket> {
         // for deferred TIPs, we can look past a single TNT packet at the head of the queue
-        let tip_idx = match self.buffered_packets.as_slice() {
-            [ControlPacket::Ip { .. }, ..] => 0,
-            [ControlPacket::Tnt { .. }, ControlPacket::Ip { .. }, ..] => 1,
+        let tip_idx = match (self.buffered_packets.front(), self.buffered_packets.get(1)) {
+            (Some(ControlPacket::Ip { .. }), _) => 0,
+            (Some(ControlPacket::Tnt { .. }), Some(ControlPacket::Ip { .. })) => 1,
             _ => return None,
         };
-        Some(self.buffered_packets.remove(tip_idx))
+        self.buffered_packets.remove(tip_idx)
     }
 
     /// Pops any available packet from the buffer. Never looks past an OVF.
     fn pop_any(&mut self) -> Option<ControlPacket> {
-        if let Some(first) = self.buffered_packets.first()
+        if let Some(first) = self.buffered_packets.front()
             && !matches!(first, ControlPacket::Ovf { .. })
         {
-            return Some(self.buffered_packets.remove(0));
+            return self.buffered_packets.pop_front();
         }
         None
     }
@@ -666,7 +666,7 @@ impl<'a> ControlPacketIterator<'a> {
     }
 
     fn extract_control_packets(&mut self, target_offset: u64, resynced: bool) {
-        let mut new_pkt_buf = Vec::new();
+        let mut new_pkt_buf = VecDeque::new();
         while self.decoder.offset().unwrap() < target_offset
             && let Some(pkt) = self
                 .decoder
@@ -696,7 +696,7 @@ impl<'a> ControlPacketIterator<'a> {
                 _ => continue,
             };
             self.resume_at_fup = matches!(control_pkt, ControlPacket::Ovf { .. });
-            new_pkt_buf.push(control_pkt);
+            new_pkt_buf.push_back(control_pkt);
         }
 
         if resynced {
