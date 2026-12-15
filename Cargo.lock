@@ -2919,7 +2919,7 @@ dependencies = [
 
 [[package]]
 name = "process-trace"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "blazesym",
  "clap",
@@ -2970,7 +2970,7 @@ dependencies = [
 
 [[package]]
 name = "pt-fuser"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "bincode-next",
  "bitflags 2.13.2",
